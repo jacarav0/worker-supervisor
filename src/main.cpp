@@ -8,8 +8,11 @@
 #include <vector>
 #include <chrono>
 #include <algorithm>
-
+#include <csignal>
+volatile sig_atomic_t stop_requested = 0;
+void on_signal(int) { stop_requested = 1; }
 using Clock = std::chrono::steady_clock;
+
 
 struct Worker {
     std::string name;
@@ -42,9 +45,12 @@ void spawn(Worker& w) {
     w.pid = pid;
     w.started = Clock::now();
     std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
-}
+};
+
 
 int main(int argc, char** argv) {
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
     auto workers = load(argc > 1 ? argv[1] : "workers.conf");
     std::map<pid_t, Worker*> by_pid;
     for (auto& w : workers) { spawn(w); by_pid[w.pid] = &w; }
