@@ -24,10 +24,11 @@ done
 
 kill -INT $SUP; wait $SUP
 left=$(pgrep -fc "fake_worker.sh 1000")
-pkill -f "sleep 1000"   # cleanup, explained below
+stray=$(pgrep -fc "sleep 1000")
 
-if [ "$n" -eq "$EXPECTED" ] && [ "$left" -eq 0 ]; then
-  echo "PASS: $ROUNDS kills, all $EXPECTED back within ${t}s, 0 orphans"; exit 0
+if [ "$n" -eq "$EXPECTED" ] && [ "$left" -eq 0 ] && [ "$stray" -eq 0 ]; then
+  echo "PASS: $ROUNDS kills, all $EXPECTED back within ${t}s, 0 orphans, 0 stray children"; exit 0
 else
-  echo "FAIL: running=$n/$EXPECTED, orphans=$left (see /tmp/kill_test.log)"; exit 1
+  echo "FAIL: running=$n/$EXPECTED, orphans=$left, stray=$stray (see /tmp/kill_test.log)"
+  pkill -f "sleep 1000"; exit 1
 fi

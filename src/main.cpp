@@ -63,6 +63,11 @@ void spawn(Worker& w) {
     for (auto& a : w.args) argv.push_back(a.data());
     argv.push_back(nullptr);
     pid_t pid = fork();
+    if (pid == 0) {
+    setpgid(0, 0);   // child: become leader of a new group
+    execvp(argv[0], argv.data()); perror("execvp"); _exit(127);
+}
+setpgid(pid, pid);   // parent too, so there's no race
     if (pid == 0) { execvp(argv[0], argv.data()); perror("execvp"); _exit(127); }
     w.pid = pid;
     w.started = Clock::now();
@@ -86,7 +91,7 @@ void kill_leftovers(const std::vector<Worker>& workers) {
             if (w.name == name && pid > 0 &&
                 proc_cmdline(pid).find(w.args[0]) != std::string::npos) {
                 std::cout << "[" << name << "] killing leftover pid=" << pid << std::endl;
-                kill(pid, SIGKILL);
+                kill(-pid, SIGKILL);
             }
     }
     sqlite3_finalize(st);
@@ -109,6 +114,7 @@ int main(int argc, char** argv) {
         pid_t pid = waitpid(-1, &status, WNOHANG);
         if (pid > 0 && by_pid.count(pid)) {
             Worker* w = by_pid[pid]; by_pid.erase(pid);
+            kill(-pid, SIGKILL);  
             auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
             if (ran >= 10) w->delay = 1;
             std::cout << "[" << w->name << "] died after " << ran << "s, restart in " << w->delay << "s" << std::endl;
@@ -122,11 +128,11 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "shutting down\n";
-    for (auto& w : workers) if (w.pid > 0) kill(w.pid, SIGTERM);
+    for (auto& w : workers) if (w.pid > 0) kill(-w.pid, SIGTERM);
     auto deadline = Clock::now() + std::chrono::seconds(5);
     while (Clock::now() < deadline && waitpid(-1, nullptr, WNOHANG) >= 0)
         usleep(100000);
-    for (auto& w : workers) if (w.pid > 0) kill(w.pid, SIGKILL);
+    for (auto& w : workers) if (w.pid > 0) kill(-w.pid, SIGKILL);
     while (waitpid(-1, nullptr, 0) > 0) {}
     sqlite3_close(db);
     std::cout << "all workers stopped\n";
