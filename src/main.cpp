@@ -11,6 +11,7 @@
 #include <csignal>
 #include <sqlite3.h>
 #include <iterator>
+#include "toml.hpp"
 sqlite3* db = nullptr; 
 volatile sig_atomic_t stop_requested = 0;
 void on_signal(int) { stop_requested = 1; }
@@ -19,7 +20,8 @@ using Clock = std::chrono::steady_clock;
 
 struct Worker {
     std::string name;
-    std::vector<std::string> args;
+    std::string command, cwd;
+std::map<std::string, std::string> env;
     pid_t pid = -1;
     int delay = 1;
     Clock::time_point started, restart_at;
@@ -27,15 +29,22 @@ struct Worker {
 
 std::vector<Worker> load(const std::string& path) {
     std::vector<Worker> ws;
-    std::ifstream f(path);
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream ss(line);
-        Worker w; ss >> w.name;
-        for (std::string a; ss >> a;) w.args.push_back(a);
-        if (!w.args.empty()) ws.push_back(w);
-    }
+    toml::table cfg;
+    try { cfg = toml::parse_file(path); }
+    catch (const toml::parse_error& e) { std::cerr << "config error: " << e << "\n"; return ws; }
+    if (auto arr = cfg["worker"].as_array())
+        for (auto& node : *arr) {
+            auto* t = node.as_table();
+            if (!t) continue;
+            Worker w;
+            w.name    = (*t)["name"].value_or(std::string{});
+            w.command = (*t)["command"].value_or(std::string{});
+            w.cwd     = (*t)["cwd"].value_or(std::string{"."});
+            if (auto env = (*t)["env"].as_table())
+                for (auto& [k, v] : *env)
+                    w.env[std::string(k.str())] = v.value_or(std::string{});
+            if (!w.name.empty() && !w.command.empty()) ws.push_back(w);
+        }
     return ws;
 }
 
@@ -59,16 +68,21 @@ void db_save(const Worker& w) {
 }
 
 void spawn(Worker& w) {
-    std::vector<char*> argv;
-    for (auto& a : w.args) argv.push_back(a.data());
-    argv.push_back(nullptr);
     pid_t pid = fork();
     if (pid == 0) {
-    setpgid(0, 0);   // child: become leader of a new group
-    execvp(argv[0], argv.data()); perror("execvp"); _exit(127);
-}
+        setpgid(0, 0);
+        if (chdir(w.cwd.c_str()) != 0) { perror("chdir"); _exit(127); }
+        for (auto& [k, v] : w.env) setenv(k.c_str(), v.c_str(), 1);
+        execl("/bin/sh", "sh", "-c", w.command.c_str(), (char*)nullptr);
+        perror("execl"); _exit(127);
+    }
+    setpgid(pid, pid);   // parent too, so there's no race
+    w.pid = pid;
+    w.started = Clock::now();
+    db_save(w);
+    std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
+
 setpgid(pid, pid);   // parent too, so there's no race
-    if (pid == 0) { execvp(argv[0], argv.data()); perror("execvp"); _exit(127); }
     w.pid = pid;
     w.started = Clock::now();
     db_save(w);
@@ -89,7 +103,7 @@ void kill_leftovers(const std::vector<Worker>& workers) {
         pid_t pid = sqlite3_column_int(st, 1);
         for (auto& w : workers)
             if (w.name == name && pid > 0 &&
-                proc_cmdline(pid).find(w.args[0]) != std::string::npos) {
+                proc_cmdline(pid).find(w.command) != std::string::npos) {
                 std::cout << "[" << name << "] killing leftover pid=" << pid << std::endl;
                 kill(-pid, SIGKILL);
             }
@@ -100,7 +114,7 @@ int main(int argc, char** argv) {
     db_open();
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    auto workers = load(argc > 1 ? argv[1] : "workers.conf");
+    auto workers = load(argc > 1 ? argv[1] : "workers.toml");
     if (workers.empty()) {
     std::cerr << "error: no workers loaded (missing or empty config?)\n";
     return 1;

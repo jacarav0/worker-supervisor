@@ -1,0 +1,8 @@
+[[worker]]
+name = "fast"
+command = "tests/fake_worker.sh 2 1"
+
+[[worker]]
+name = "slow"
+command = "tests/fake_worker.sh 15 0"
+env = { GREETING = "hello" }

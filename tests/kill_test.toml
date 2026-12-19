@@ -1,0 +1,11 @@
+[[worker]]
+name = "a"
+command = "tests/fake_worker.sh 1000 0"
+
+[[worker]]
+name = "b"
+command = "tests/fake_worker.sh 1000 0"
+
+[[worker]]
+name = "c"
+command = "tests/fake_worker.sh 1000 0"
