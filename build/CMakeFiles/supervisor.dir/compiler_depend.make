@@ -72,6 +72,7 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
   /usr/include/c++/13/bits/stl_tree.h \
   /usr/include/c++/13/bits/stl_uninitialized.h \
   /usr/include/c++/13/bits/stl_vector.h \
+  /usr/include/c++/13/bits/stream_iterator.h \
   /usr/include/c++/13/bits/streambuf.tcc \
   /usr/include/c++/13/bits/streambuf_iterator.h \
   /usr/include/c++/13/bits/string_view.tcc \
@@ -108,6 +109,7 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
   /usr/include/c++/13/iosfwd \
   /usr/include/c++/13/iostream \
   /usr/include/c++/13/istream \
+  /usr/include/c++/13/iterator \
   /usr/include/c++/13/limits \
   /usr/include/c++/13/map \
   /usr/include/c++/13/new \
@@ -263,8 +265,6 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 
 /usr/lib/gcc/x86_64-linux-gnu/13/include/stdint.h:
 
-/usr/include/c++/13/bits/streambuf.tcc:
-
 /usr/include/c++/13/bits/cxxabi_init_exception.h:
 
 /usr/include/c++/13/system_error:
@@ -367,9 +367,15 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 
 /usr/include/c++/13/bits/stringfwd.h:
 
+/usr/include/c++/13/bits/streambuf.tcc:
+
 /usr/include/c++/13/bits/new_allocator.h:
 
 /usr/include/c++/13/bits/stl_uninitialized.h:
+
+/usr/lib/gcc/x86_64-linux-gnu/13/include/stdarg.h:
+
+/usr/include/x86_64-linux-gnu/bits/siginfo-consts.h:
 
 /usr/include/x86_64-linux-gnu/bits/sigaction.h:
 
@@ -430,6 +436,8 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 /usr/include/x86_64-linux-gnu/c++/13/bits/c++locale.h:
 
 /usr/include/x86_64-linux-gnu/c++/13/bits/os_defines.h:
+
+/usr/include/c++/13/bits/stream_iterator.h:
 
 /usr/include/c++/13/algorithm:
 
@@ -495,13 +503,9 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 
 /usr/include/x86_64-linux-gnu/bits/endianness.h:
 
-/usr/include/c++/13/bits/ios_base.h:
-
 /usr/include/x86_64-linux-gnu/c++/13/bits/c++config.h:
 
 /usr/include/c++/13/bits/ostream.tcc:
-
-/usr/include/ctype.h:
 
 /usr/include/c++/13/bits/stl_map.h:
 
@@ -518,6 +522,12 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 /usr/include/x86_64-linux-gnu/bits/ss_flags.h:
 
 /usr/include/x86_64-linux-gnu/bits/types/sig_atomic_t.h:
+
+/usr/include/c++/13/bits/ios_base.h:
+
+/usr/include/c++/13/iterator:
+
+/usr/include/x86_64-linux-gnu/bits/posix_opt.h:
 
 /usr/include/c++/13/bits/invoke.h:
 
@@ -554,6 +564,8 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 /usr/include/c++/13/bits/fstream.tcc:
 
 /usr/include/c++/13/bits/stl_construct.h:
+
+/usr/include/ctype.h:
 
 /usr/include/features.h:
 
@@ -626,8 +638,6 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 /usr/include/x86_64-linux-gnu/bits/getopt_core.h:
 
 /usr/include/x86_64-linux-gnu/bits/locale.h:
-
-/usr/include/x86_64-linux-gnu/bits/posix_opt.h:
 
 /usr/include/x86_64-linux-gnu/bits/pthreadtypes.h:
 
@@ -772,7 +782,3 @@ CMakeFiles/supervisor.dir/src/main.cpp.o: /home/jacar/worker-supervisor/src/main
 /usr/include/x86_64-linux-gnu/sys/types.h:
 
 /usr/include/x86_64-linux-gnu/sys/ucontext.h:
-
-/usr/include/x86_64-linux-gnu/bits/siginfo-consts.h:
-
-/usr/lib/gcc/x86_64-linux-gnu/13/include/stdarg.h:

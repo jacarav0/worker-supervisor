@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <csignal>
 #include <sqlite3.h>
+#include <iterator>
 sqlite3* db = nullptr; 
 volatile sig_atomic_t stop_requested = 0;
 void on_signal(int) { stop_requested = 1; }
@@ -68,12 +69,34 @@ void spawn(Worker& w) {
     db_save(w);
     std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
 }
+std::string proc_cmdline(pid_t pid) {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
+    std::string s((std::istreambuf_iterator<char>(f)), {});
+    std::replace(s.begin(), s.end(), '\0', ' ');
+    return s;
+}
 
+void kill_leftovers(const std::vector<Worker>& workers) {
+    sqlite3_stmt* st;
+    sqlite3_prepare_v2(db, "SELECT name, pid FROM workers", -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        std::string name = (const char*)sqlite3_column_text(st, 0);
+        pid_t pid = sqlite3_column_int(st, 1);
+        for (auto& w : workers)
+            if (w.name == name && pid > 0 &&
+                proc_cmdline(pid).find(w.args[0]) != std::string::npos) {
+                std::cout << "[" << name << "] killing leftover pid=" << pid << std::endl;
+                kill(pid, SIGKILL);
+            }
+    }
+    sqlite3_finalize(st);
+}
 int main(int argc, char** argv) {
     db_open();
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     auto workers = load(argc > 1 ? argv[1] : "workers.conf");
+    kill_leftovers(workers);
     std::map<pid_t, Worker*> by_pid;
     for (auto& w : workers) { spawn(w); by_pid[w.pid] = &w; }
 
