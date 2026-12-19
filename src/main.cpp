@@ -9,6 +9,8 @@
 #include <chrono>
 #include <algorithm>
 #include <csignal>
+#include <sqlite3.h>
+sqlite3* db = nullptr; 
 volatile sig_atomic_t stop_requested = 0;
 void on_signal(int) { stop_requested = 1; }
 using Clock = std::chrono::steady_clock;
@@ -36,6 +38,25 @@ std::vector<Worker> load(const std::string& path) {
     return ws;
 }
 
+void db_open() {
+    sqlite3_open("state.db", &db);
+    sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS workers("
+                     "name TEXT PRIMARY KEY, pid INTEGER, restarts INTEGER DEFAULT 0)",
+                 nullptr, nullptr, nullptr);
+}
+
+void db_save(const Worker& w) {
+    sqlite3_stmt* st;
+    sqlite3_prepare_v2(db,
+        "INSERT INTO workers(name,pid) VALUES(?,?) "
+        "ON CONFLICT(name) DO UPDATE SET pid=excluded.pid, restarts=restarts+1",
+        -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, w.name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, w.pid);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+}
+
 void spawn(Worker& w) {
     std::vector<char*> argv;
     for (auto& a : w.args) argv.push_back(a.data());
@@ -44,20 +65,21 @@ void spawn(Worker& w) {
     if (pid == 0) { execvp(argv[0], argv.data()); perror("execvp"); _exit(127); }
     w.pid = pid;
     w.started = Clock::now();
+    db_save(w);
     std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
-};
-
+}
 
 int main(int argc, char** argv) {
+    db_open();
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     auto workers = load(argc > 1 ? argv[1] : "workers.conf");
     std::map<pid_t, Worker*> by_pid;
     for (auto& w : workers) { spawn(w); by_pid[w.pid] = &w; }
 
-    while (true) {
+    while (!stop_requested) {
         int status;
-        pid_t pid = waitpid(-1, &status, WNOHANG);   // don't block
+        pid_t pid = waitpid(-1, &status, WNOHANG);
         if (pid > 0 && by_pid.count(pid)) {
             Worker* w = by_pid[pid]; by_pid.erase(pid);
             auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
@@ -69,6 +91,17 @@ int main(int argc, char** argv) {
         }
         for (auto& w : workers)
             if (w.pid == -1 && Clock::now() >= w.restart_at) { spawn(w); by_pid[w.pid] = &w; }
-        usleep(50 * 1000);   // 50ms tick
+        usleep(50 * 1000);
     }
+
+    std::cout << "shutting down\n";
+    for (auto& w : workers) if (w.pid > 0) kill(w.pid, SIGTERM);
+    auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (Clock::now() < deadline && waitpid(-1, nullptr, WNOHANG) >= 0)
+        usleep(100000);
+    for (auto& w : workers) if (w.pid > 0) kill(w.pid, SIGKILL);
+    while (waitpid(-1, nullptr, 0) > 0) {}
+    sqlite3_close(db);
+    std::cout << "all workers stopped\n";
+    return 0;
 }

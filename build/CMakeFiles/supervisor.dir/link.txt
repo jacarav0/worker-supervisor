@@ -1,1 +1,1 @@
-/usr/bin/c++ CMakeFiles/supervisor.dir/src/main.cpp.o -o supervisor 
+/usr/bin/c++ CMakeFiles/supervisor.dir/src/main.cpp.o -o supervisor  -lsqlite3 

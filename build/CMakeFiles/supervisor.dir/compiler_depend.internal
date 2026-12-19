@@ -138,6 +138,7 @@ CMakeFiles/supervisor.dir/src/main.cpp.o
  /usr/include/pthread.h
  /usr/include/sched.h
  /usr/include/signal.h
+ /usr/include/sqlite3.h
  /usr/include/stdc-predef.h
  /usr/include/stdint.h
  /usr/include/stdio.h
