@@ -96,6 +96,10 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     auto workers = load(argc > 1 ? argv[1] : "workers.conf");
+    if (workers.empty()) {
+    std::cerr << "error: no workers loaded (missing or empty config?)\n";
+    return 1;
+    }
     kill_leftovers(workers);
     std::map<pid_t, Worker*> by_pid;
     for (auto& w : workers) { spawn(w); by_pid[w.pid] = &w; }
