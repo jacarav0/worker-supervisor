@@ -6,3 +6,9 @@ command = "tests/fake_worker.sh 2 1"
 name = "slow"
 command = "tests/fake_worker.sh 15 0"
 env = { GREETING = "hello" }
+
+[[worker]]
+name = "heartbeat"
+command = "./start.sh"
+cwd = "examples/heartbeat"
+env = { BOT_NAME = "heartbeat-1" }

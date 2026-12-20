@@ -73,7 +73,8 @@ void spawn(Worker& w) {
         setpgid(0, 0);
         if (chdir(w.cwd.c_str()) != 0) { perror("chdir"); _exit(127); }
         for (auto& [k, v] : w.env) setenv(k.c_str(), v.c_str(), 1);
-        execl("/bin/sh", "sh", "-c", w.command.c_str(), (char*)nullptr);
+        std::string cmd = "exec " + w.command;
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
         perror("execl"); _exit(127);
     }
     setpgid(pid, pid);   // parent too, so there's no race
@@ -110,6 +111,7 @@ void kill_leftovers(const std::vector<Worker>& workers) {
     }
     sqlite3_finalize(st);
 }
+
 int main(int argc, char** argv) {
     db_open();
     std::signal(SIGINT, on_signal);
@@ -128,6 +130,9 @@ int main(int argc, char** argv) {
         pid_t pid = waitpid(-1, &status, WNOHANG);
         if (pid > 0 && by_pid.count(pid)) {
             Worker* w = by_pid[pid]; by_pid.erase(pid);
+            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+            std::cout << "REAP " << pid << " " << ns << std::endl;
             kill(-pid, SIGKILL);  
             auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
             if (ran >= 10) w->delay = 1;
