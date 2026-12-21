@@ -1,5 +1,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
+#include <poll.h>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -9,21 +11,22 @@
 #include <chrono>
 #include <algorithm>
 #include <csignal>
-#include <sqlite3.h>
 #include <iterator>
+#include <sqlite3.h>
 #include "toml.hpp"
-sqlite3* db = nullptr; 
+
+sqlite3* db = nullptr;
 volatile sig_atomic_t stop_requested = 0;
 void on_signal(int) { stop_requested = 1; }
 using Clock = std::chrono::steady_clock;
 
-
 struct Worker {
     std::string name;
     std::string command, cwd;
-std::map<std::string, std::string> env;
+    std::map<std::string, std::string> env;
     pid_t pid = -1;
     int delay = 1;
+    int pidfd = -1;   // -1 means "no pidfd open"
     Clock::time_point started, restart_at;
 };
 
@@ -79,16 +82,13 @@ void spawn(Worker& w) {
     }
     setpgid(pid, pid);   // parent too, so there's no race
     w.pid = pid;
-    w.started = Clock::now();
-    db_save(w);
-    std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
-
-setpgid(pid, pid);   // parent too, so there's no race
-    w.pid = pid;
+    w.pidfd = syscall(SYS_pidfd_open, pid, 0);   // parent only, new pid
+    if (w.pidfd < 0) perror("pidfd_open");
     w.started = Clock::now();
     db_save(w);
     std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
 }
+
 std::string proc_cmdline(pid_t pid) {
     std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
     std::string s((std::istreambuf_iterator<char>(f)), {});
@@ -118,32 +118,52 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     auto workers = load(argc > 1 ? argv[1] : "workers.toml");
     if (workers.empty()) {
-    std::cerr << "error: no workers loaded (missing or empty config?)\n";
-    return 1;
+        std::cerr << "error: no workers loaded (missing or empty config?)\n";
+        return 1;
     }
     kill_leftovers(workers);
     std::map<pid_t, Worker*> by_pid;
     for (auto& w : workers) { spawn(w); by_pid[w.pid] = &w; }
 
     while (!stop_requested) {
-        int status;
-        pid_t pid = waitpid(-1, &status, WNOHANG);
-        if (pid > 0 && by_pid.count(pid)) {
-            Worker* w = by_pid[pid]; by_pid.erase(pid);
-            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-            std::cout << "REAP " << pid << " " << ns << std::endl;
-            kill(-pid, SIGKILL);  
-            auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
-            if (ran >= 10) w->delay = 1;
-            std::cout << "[" << w->name << "] died after " << ran << "s, restart in " << w->delay << "s" << std::endl;
-            w->restart_at = Clock::now() + std::chrono::seconds(w->delay);
-            w->delay = std::min(w->delay * 2, 30);
-            w->pid = -1;
+        // 1. collect every live pidfd
+        std::vector<pollfd> fds;
+        std::vector<Worker*> owners;
+        for (auto& wk : workers) {
+            if (wk.pidfd >= 0) {
+                fds.push_back({wk.pidfd, POLLIN, 0});
+                owners.push_back(&wk);
+            }
         }
+        // 2. sleep until a worker dies (max 100 ms, for Ctrl+C and restart timers)
+        poll(fds.data(), fds.size(), 100);
+
+        // 3. reap only the ones that died
+        for (size_t i = 0; i < fds.size(); i++) {
+            if (!(fds[i].revents & POLLIN)) continue;
+            int status;
+            pid_t pid = waitpid(owners[i]->pid, &status, 0);
+
+            if (pid > 0 && by_pid.count(pid)) {
+                Worker* w = by_pid[pid]; by_pid.erase(pid);
+                close(w->pidfd);
+                w->pidfd = -1;
+                auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                std::cout << "REAP " << pid << " " << ns << std::endl;
+                kill(-pid, SIGKILL);
+                auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
+                if (ran >= 10) w->delay = 1;
+                std::cout << "[" << w->name << "] died after " << ran << "s, restart in " << w->delay << "s" << std::endl;
+                w->restart_at = Clock::now() + std::chrono::seconds(w->delay);
+                w->delay = std::min(w->delay * 2, 30);
+                w->pid = -1;
+            }
+        }
+
+        // 4. restart anyone whose backoff is over
         for (auto& w : workers)
             if (w.pid == -1 && Clock::now() >= w.restart_at) { spawn(w); by_pid[w.pid] = &w; }
-        usleep(50 * 1000);
     }
 
     std::cout << "shutting down\n";

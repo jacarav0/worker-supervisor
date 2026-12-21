@@ -1,3 +1,0 @@
-/home/jacar/worker-supervisor/build/CMakeFiles/supervisor.dir
-/home/jacar/worker-supervisor/build/CMakeFiles/edit_cache.dir
-/home/jacar/worker-supervisor/build/CMakeFiles/rebuild_cache.dir
