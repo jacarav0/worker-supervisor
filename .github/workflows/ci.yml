@@ -1,0 +1,21 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake libsqlite3-dev
+      - name: Build
+        run: cmake -S . -B build && cmake --build build
+      - name: Kill test
+        run: |
+          ./tests/kill_test.sh | tee kill.log
+          grep -q '^PASS' kill.log
+      - name: Hang test
+        run: |
+          timeout 15 ./build/supervisor examples/hang.toml > hang.log 2>&1 || true
+          cat hang.log
+          grep -q 'hung: no heartbeat' hang.log
