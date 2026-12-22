@@ -1,0 +1,4 @@
+[[worker]]
+name = "leaky"
+command = "python3 examples/leak.py"
+memory_max = "50M"

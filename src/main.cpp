@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
@@ -30,6 +31,11 @@ struct Worker {
     int delay = 1;
     int pidfd = -1;   // -1 means "no pidfd open"
     Clock::time_point started, restart_at;
+
+    std::string memory_max;         // like "200M", empty = no limit
+    std::string cgroup;             // group for new processes
+    std::string live_cgroup;        // group the current process is in
+    long long oom_seen = 0;         // out-of-memory kills already reported
 
     int heartbeat_timeout = 0;      // seconds, 0 = off
     std::string heartbeat_file;
@@ -69,6 +75,7 @@ std::vector<Worker> load(const std::string& path) {
             w.command = (*t)["command"].value_or(std::string{});
             w.cwd     = (*t)["cwd"].value_or(std::string{"."});
             w.heartbeat_timeout = (*t)["heartbeat_timeout"].value_or(0);
+            w.memory_max = (*t)["memory_max"].value_or(std::string{});
             if (auto env = (*t)["env"].as_table())
                 for (auto& [k, v] : *env)
                     w.env[std::string(k.str())] = v.value_or(std::string{});
@@ -89,6 +96,61 @@ long long proc_start_time(pid_t pid) {
     long long start = 0;
     in >> start;                              // field 22: starttime
     return start;
+}
+
+bool write_file(const std::string& path, const std::string& text) {
+    std::ofstream f(path);
+    f << text << std::flush;
+    return f.good();
+}
+
+// the cgroup folder a process is in
+std::string cgroup_of(pid_t pid) {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/cgroup");
+    std::string line;
+    while (std::getline(f, line))
+        if (line.rfind("0::", 0) == 0) return "/sys/fs/cgroup" + line.substr(3);
+    return "";
+}
+
+// how many processes the kernel killed here for going over the limit
+long long oom_kills(const std::string& cgroup) {
+    std::ifstream f(cgroup + "/memory.events");
+    std::string key;
+    long long n;
+    while (f >> key >> n) if (key == "oom_kill") return n;
+    return 0;
+}
+
+// make one cgroup per worker that has a memory limit
+bool setup_cgroups(std::vector<Worker>& workers) {
+    bool needed = false;
+    for (auto& w : workers) if (!w.memory_max.empty()) needed = true;
+    if (!needed) return true;
+
+    // a cgroup can't hold processes and also limit its children,
+    // so the supervisor moves into a group of its own first
+    std::string root = cgroup_of(getpid());
+    mkdir((root + "/supervisor").c_str(), 0755);
+    if (!write_file(root + "/supervisor/cgroup.procs", std::to_string(getpid())) ||
+        !write_file(root + "/cgroup.subtree_control", "+memory")) {
+        std::cerr << "error: memory_max needs a cgroup we control. Start with:\n"
+                     "  systemd-run --user --scope -p Delegate=yes ./build/supervisor\n";
+        return false;
+    }
+    for (auto& w : workers) {
+        if (w.memory_max.empty()) continue;
+        w.cgroup = root + "/worker-" + w.name;
+        mkdir(w.cgroup.c_str(), 0755);
+        if (!write_file(w.cgroup + "/memory.max", w.memory_max)) {
+            std::cerr << "error: [" << w.name << "] bad memory_max \"" << w.memory_max
+                      << "\" (use something like 200M or 1G)\n";
+            return false;
+        }
+        write_file(w.cgroup + "/memory.swap.max", "0");   // no dodging the limit with swap
+        write_file(w.cgroup + "/memory.oom.group", "1");  // kill the whole worker, not one child
+    }
+    return true;
 }
 
 // when the file last changed, in nanoseconds (0 = no file yet)
@@ -146,9 +208,16 @@ void db_save(const Worker& w) {
 
 void spawn(Worker& w) {
     reset_heartbeat(w);
+    w.live_cgroup = w.cgroup;
+    if (!w.cgroup.empty()) w.oom_seen = oom_kills(w.cgroup);
     pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
+        if (!w.cgroup.empty()) {  // join before exec, so the limit covers everything
+            int fd = open((w.cgroup + "/cgroup.procs").c_str(), O_WRONLY);
+            if (fd < 0 || write(fd, "0", 1) != 1) { perror("cgroup"); _exit(127); }
+            close(fd);
+        }
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, nullptr);  // let the worker receive signals
@@ -186,6 +255,8 @@ void adopt_survivors(std::vector<Worker>& workers) {
             w.pidfd = fd;
             w.started = Clock::now();
             reset_heartbeat(w);
+            w.live_cgroup = cgroup_of(pid);  // still in the old supervisor's group
+            w.oom_seen = oom_kills(w.live_cgroup);
             std::cout << "[" << name << "] adopted pid=" << pid << std::endl;
         }
     }
@@ -248,6 +319,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!setup_cgroups(workers)) return 1;
+
     // full path, because each worker may run in a different folder
     auto hb_dir = std::filesystem::current_path() / "heartbeats";
     std::filesystem::create_directories(hb_dir);
@@ -291,6 +364,9 @@ int main(int argc, char** argv) {
                     std::chrono::system_clock::now().time_since_epoch()).count();
                 std::cout << "REAP " << pid << " " << ns << std::endl;
                 kill(-pid, SIGKILL);
+                if (!w->memory_max.empty() && oom_kills(w->live_cgroup) > w->oom_seen)
+                    std::cout << "[" << w->name << "] ran out of memory (limit "
+                              << w->memory_max << ")" << std::endl;
                 auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
                 if (ran >= 10) w->delay = 1;
                 std::cout << "[" << w->name << "] died after " << ran << "s, restart in " << w->delay << "s" << std::endl;
