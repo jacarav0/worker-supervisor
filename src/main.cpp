@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
+#include <sys/signalfd.h>
 #include <poll.h>
 #include <fstream>
 #include <sstream>
@@ -16,8 +17,6 @@
 #include "toml.hpp"
 
 sqlite3* db = nullptr;
-volatile sig_atomic_t stop_requested = 0;
-void on_signal(int) { stop_requested = 1; }
 using Clock = std::chrono::steady_clock;
 
 struct Worker {
@@ -63,21 +62,40 @@ std::vector<Worker> load(const std::string& path) {
     return ws;
 }
 
+// when the kernel says this process started (0 = no such process)
+long long proc_start_time(pid_t pid) {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
+    std::string s((std::istreambuf_iterator<char>(f)), {});
+    auto pos = s.rfind(')');  // the name in (...) can contain spaces, so skip past it
+    if (pos == std::string::npos) return 0;
+    std::istringstream in(s.substr(pos + 1));
+    std::string skip;
+    for (int i = 0; i < 19; i++) in >> skip;  // fields 3 to 21
+    long long start = 0;
+    in >> start;                              // field 22: starttime
+    return start;
+}
+
 void db_open() {
     sqlite3_open("state.db", &db);
     sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS workers("
                      "name TEXT PRIMARY KEY, pid INTEGER, restarts INTEGER DEFAULT 0)",
+                 nullptr, nullptr, nullptr);
+    // adds the column once; on later runs this fails harmlessly
+    sqlite3_exec(db, "ALTER TABLE workers ADD COLUMN start_time INTEGER DEFAULT 0",
                  nullptr, nullptr, nullptr);
 }
 
 void db_save(const Worker& w) {
     sqlite3_stmt* st;
     sqlite3_prepare_v2(db,
-        "INSERT INTO workers(name,pid) VALUES(?,?) "
-        "ON CONFLICT(name) DO UPDATE SET pid=excluded.pid, restarts=restarts+1",
+        "INSERT INTO workers(name,pid,start_time) VALUES(?,?,?) "
+        "ON CONFLICT(name) DO UPDATE SET pid=excluded.pid, "
+        "start_time=excluded.start_time, restarts=restarts+1",
         -1, &st, nullptr);
     sqlite3_bind_text(st, 1, w.name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 2, w.pid);
+    sqlite3_bind_int64(st, 3, proc_start_time(w.pid));
     sqlite3_step(st);
     sqlite3_finalize(st);
 }
@@ -86,6 +104,9 @@ void spawn(Worker& w) {
     pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, nullptr);  // let the worker receive signals
         if (chdir(w.cwd.c_str()) != 0) { perror("chdir"); _exit(127); }
         for (auto& [k, v] : w.env) setenv(k.c_str(), v.c_str(), 1);
         std::string cmd = "exec " + w.command;
@@ -101,43 +122,55 @@ void spawn(Worker& w) {
     std::cout << "[" << w.name << "] started pid=" << pid << std::endl;
 }
 
-std::string proc_cmdline(pid_t pid) {
-    std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
-    std::string s((std::istreambuf_iterator<char>(f)), {});
-    std::replace(s.begin(), s.end(), '\0', ' ');
-    return s;
-}
-
-void kill_leftovers(const std::vector<Worker>& workers) {
+// take back workers that outlived a crashed supervisor
+void adopt_survivors(std::vector<Worker>& workers) {
     sqlite3_stmt* st;
-    sqlite3_prepare_v2(db, "SELECT name, pid FROM workers", -1, &st, nullptr);
+    sqlite3_prepare_v2(db, "SELECT name, pid, start_time FROM workers", -1, &st, nullptr);
     while (sqlite3_step(st) == SQLITE_ROW) {
         std::string name = (const char*)sqlite3_column_text(st, 0);
         pid_t pid = sqlite3_column_int(st, 1);
-        for (auto& w : workers)
-            if (w.name == name && pid > 0 &&
-                proc_cmdline(pid).find(w.command) != std::string::npos) {
-                std::cout << "[" << name << "] killing leftover pid=" << pid << std::endl;
-                kill(-pid, SIGKILL);
-            }
+        long long saved_start = sqlite3_column_int64(st, 2);
+        for (auto& w : workers) {
+            if (w.name != name || pid <= 0 || saved_start == 0) continue;
+            int fd = syscall(SYS_pidfd_open, pid, 0);
+            if (fd < 0) continue;  // already gone
+            // open first, then check, so the pid can't be reused in between
+            if (proc_start_time(pid) != saved_start) { close(fd); continue; }
+            w.pid = pid;
+            w.pidfd = fd;
+            w.started = Clock::now();
+            std::cout << "[" << name << "] adopted pid=" << pid << std::endl;
+        }
     }
     sqlite3_finalize(st);
 }
 
 int main(int argc, char** argv) {
     db_open();
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
+
+    // turn SIGINT/SIGTERM into an fd that poll() can watch
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigprocmask(SIG_BLOCK, &mask, nullptr);
+    int sigfd = signalfd(-1, &mask, SFD_CLOEXEC);
+    if (sigfd < 0) { perror("signalfd"); return 1; }
+
     auto workers = load(argc > 1 ? argv[1] : "workers.toml");
     if (workers.empty()) {
         std::cerr << "error: no workers loaded (missing or empty config?)\n";
         return 1;
     }
-    kill_leftovers(workers);
-    std::map<pid_t, Worker*> by_pid;
-    for (auto& w : workers) { spawn(w); by_pid[w.pid] = &w; }
 
-    while (!stop_requested) {
+    adopt_survivors(workers);
+    std::map<pid_t, Worker*> by_pid;
+    for (auto& w : workers) {
+        if (w.pid == -1) spawn(w);  // only start what isn't already running
+        by_pid[w.pid] = &w;
+    }
+
+    while (true) {
         // 1. collect every live pidfd
         std::vector<pollfd> fds;
         std::vector<Worker*> owners;
@@ -147,19 +180,20 @@ int main(int argc, char** argv) {
                 owners.push_back(&wk);
             }
         }
+        fds.push_back({sigfd, POLLIN, 0});  // always last, has no owner
 
-        // 2. sleep until a worker dies or the next restart is due
-        int t = next_timeout_ms(workers, Clock::now());
-        if (t == -1 || t > 1000) t = 1000;  // cap until signalfd is in
-        poll(fds.data(), fds.size(), t);
+        // 2. sleep until a worker dies, a restart is due, or a stop signal arrives
+        poll(fds.data(), fds.size(), next_timeout_ms(workers, Clock::now()));
+        if (fds.back().revents & POLLIN) break;  // Ctrl+C or SIGTERM
 
         // 3. reap only the ones that died
-        for (size_t i = 0; i < fds.size(); i++) {
+        for (size_t i = 0; i < owners.size(); i++) {
             if (!(fds[i].revents & POLLIN)) continue;
             int status;
-            pid_t pid = waitpid(owners[i]->pid, &status, 0);
+            pid_t pid = owners[i]->pid;
+            waitpid(pid, &status, 0);  // fails for adopted workers, which is fine
 
-            if (pid > 0 && by_pid.count(pid)) {
+            if (by_pid.count(pid)) {
                 Worker* w = by_pid[pid]; by_pid.erase(pid);
                 close(w->pidfd);
                 w->pidfd = -1;
@@ -183,11 +217,23 @@ int main(int argc, char** argv) {
 
     std::cout << "shutting down\n";
     for (auto& w : workers) if (w.pid > 0) kill(-w.pid, SIGTERM);
+
+    // wait up to 5s, using pidfds because waitpid can't see adopted workers
     auto deadline = Clock::now() + std::chrono::seconds(5);
-    while (Clock::now() < deadline && waitpid(-1, nullptr, WNOHANG) >= 0)
-        usleep(100000);
+    bool all_dead = false;
+    while (!all_dead && Clock::now() < deadline) {
+        all_dead = true;
+        for (auto& w : workers) {
+            if (w.pid <= 0) continue;
+            pollfd p{w.pidfd, POLLIN, 0};
+            if (poll(&p, 1, 0) == 0) all_dead = false;  // still running
+        }
+        if (!all_dead) usleep(50000);
+    }
+
     for (auto& w : workers) if (w.pid > 0) kill(-w.pid, SIGKILL);
     while (waitpid(-1, nullptr, 0) > 0) {}
+    close(sigfd);
     sqlite3_close(db);
     std::cout << "all workers stopped\n";
     return 0;
