@@ -14,6 +14,7 @@
 #include <chrono>
 #include <algorithm>
 #include <csignal>
+#include <cstdio>
 #include <iterator>
 #include <sqlite3.h>
 #include "toml.hpp"
@@ -191,7 +192,45 @@ void adopt_survivors(std::vector<Worker>& workers) {
     sqlite3_finalize(st);
 }
 
+// print one line per worker, from a second terminal
+int show_status(const std::string& config) {
+    auto workers = load(config);
+    if (workers.empty()) { std::cerr << "error: no workers in " << config << "\n"; return 1; }
+    db_open();
+    double now = 0;  // seconds since boot
+    std::ifstream("/proc/uptime") >> now;
+
+    printf("%-16s %-8s %8s %10s %9s\n", "NAME", "STATE", "PID", "UPTIME", "RESTARTS");
+    for (auto& w : workers) {
+        int pid = 0, restarts = 0;
+        long long start = 0;
+        sqlite3_stmt* st;
+        sqlite3_prepare_v2(db, "SELECT pid, start_time, restarts FROM workers WHERE name=?",
+                           -1, &st, nullptr);
+        sqlite3_bind_text(st, 1, w.name.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            pid = sqlite3_column_int(st, 0);
+            start = sqlite3_column_int64(st, 1);
+            restarts = sqlite3_column_int(st, 2);
+        }
+        sqlite3_finalize(st);
+
+        // same pid and same start time = really our worker
+        if (start > 0 && proc_start_time(pid) == start) {
+            long up = static_cast<long>(now - double(start) / sysconf(_SC_CLK_TCK));
+            printf("%-16s %-8s %8d %9lds %9d\n", w.name.c_str(), "running", pid, up, restarts);
+        } else {
+            printf("%-16s %-8s %8s %10s %9d\n", w.name.c_str(), "down", "-", "-", restarts);
+        }
+    }
+    sqlite3_close(db);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "status")
+        return show_status(argc > 2 ? argv[2] : "workers.toml");
+
     db_open();
 
     // turn SIGINT/SIGTERM into an fd that poll() can watch
