@@ -1,8 +1,10 @@
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/signalfd.h>
 #include <poll.h>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -27,15 +29,26 @@ struct Worker {
     int delay = 1;
     int pidfd = -1;   // -1 means "no pidfd open"
     Clock::time_point started, restart_at;
+
+    int heartbeat_timeout = 0;      // seconds, 0 = off
+    std::string heartbeat_file;
+    long long heartbeat_mtime = 0;  // last file timestamp we saw
+    Clock::time_point last_beat;    // when we saw it change
 };
 
-// how long poll() may sleep before the next restart is due
+// how long poll() may sleep before there's something to do
 int next_timeout_ms(const std::vector<Worker>& workers, Clock::time_point now) {
     int best = -1;  // -1 = nothing scheduled
     for (const auto& w : workers) {
-        if (w.pid != -1) continue;  // running, no restart due
-        auto left = std::chrono::ceil<std::chrono::milliseconds>(w.restart_at - now).count();
-        int ms = static_cast<int>(std::max<long long>(left, 0));
+        int ms;
+        if (w.pid == -1) {  // waiting to restart
+            auto left = std::chrono::ceil<std::chrono::milliseconds>(w.restart_at - now).count();
+            ms = static_cast<int>(std::max<long long>(left, 0));
+        } else if (w.heartbeat_timeout > 0) {
+            ms = 1000;      // check heartbeats once a second
+        } else {
+            continue;       // running, nothing to schedule
+        }
         if (best == -1 || ms < best) best = ms;
     }
     return best;
@@ -54,6 +67,7 @@ std::vector<Worker> load(const std::string& path) {
             w.name    = (*t)["name"].value_or(std::string{});
             w.command = (*t)["command"].value_or(std::string{});
             w.cwd     = (*t)["cwd"].value_or(std::string{"."});
+            w.heartbeat_timeout = (*t)["heartbeat_timeout"].value_or(0);
             if (auto env = (*t)["env"].as_table())
                 for (auto& [k, v] : *env)
                     w.env[std::string(k.str())] = v.value_or(std::string{});
@@ -74,6 +88,35 @@ long long proc_start_time(pid_t pid) {
     long long start = 0;
     in >> start;                              // field 22: starttime
     return start;
+}
+
+// when the file last changed, in nanoseconds (0 = no file yet)
+long long file_mtime(const std::string& path) {
+    struct stat s;
+    if (stat(path.c_str(), &s) != 0) return 0;
+    return s.st_mtim.tv_sec * 1000000000LL + s.st_mtim.tv_nsec;
+}
+
+// start counting silence from now
+void reset_heartbeat(Worker& w) {
+    w.heartbeat_mtime = file_mtime(w.heartbeat_file);
+    w.last_beat = Clock::now();
+}
+
+// kill workers that are alive but have gone quiet
+void check_heartbeats(std::vector<Worker>& workers) {
+    for (auto& w : workers) {
+        if (w.pid == -1 || w.heartbeat_timeout <= 0) continue;
+        if (file_mtime(w.heartbeat_file) != w.heartbeat_mtime) {
+            reset_heartbeat(w);  // it changed, so the worker is making progress
+            continue;
+        }
+        if (Clock::now() - w.last_beat < std::chrono::seconds(w.heartbeat_timeout)) continue;
+        std::cout << "[" << w.name << "] hung: no heartbeat for "
+                  << w.heartbeat_timeout << "s, killing pid=" << w.pid << std::endl;
+        kill(-w.pid, SIGKILL);   // its pidfd wakes poll(), then it restarts as usual
+        reset_heartbeat(w);      // so we don't report it twice
+    }
 }
 
 void db_open() {
@@ -101,6 +144,7 @@ void db_save(const Worker& w) {
 }
 
 void spawn(Worker& w) {
+    reset_heartbeat(w);
     pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
@@ -109,6 +153,7 @@ void spawn(Worker& w) {
         sigprocmask(SIG_SETMASK, &none, nullptr);  // let the worker receive signals
         if (chdir(w.cwd.c_str()) != 0) { perror("chdir"); _exit(127); }
         for (auto& [k, v] : w.env) setenv(k.c_str(), v.c_str(), 1);
+        if (w.heartbeat_timeout > 0) setenv("HEARTBEAT_FILE", w.heartbeat_file.c_str(), 1);
         std::string cmd = "exec " + w.command;
         execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
         perror("execl"); _exit(127);
@@ -139,6 +184,7 @@ void adopt_survivors(std::vector<Worker>& workers) {
             w.pid = pid;
             w.pidfd = fd;
             w.started = Clock::now();
+            reset_heartbeat(w);
             std::cout << "[" << name << "] adopted pid=" << pid << std::endl;
         }
     }
@@ -163,6 +209,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // full path, because each worker may run in a different folder
+    auto hb_dir = std::filesystem::current_path() / "heartbeats";
+    std::filesystem::create_directories(hb_dir);
+    for (auto& w : workers) w.heartbeat_file = (hb_dir / w.name).string();
+
     adopt_survivors(workers);
     std::map<pid_t, Worker*> by_pid;
     for (auto& w : workers) {
@@ -182,7 +233,7 @@ int main(int argc, char** argv) {
         }
         fds.push_back({sigfd, POLLIN, 0});  // always last, has no owner
 
-        // 2. sleep until a worker dies, a restart is due, or a stop signal arrives
+        // 2. sleep until a worker dies, something is due, or a stop signal arrives
         poll(fds.data(), fds.size(), next_timeout_ms(workers, Clock::now()));
         if (fds.back().revents & POLLIN) break;  // Ctrl+C or SIGTERM
 
@@ -210,7 +261,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 4. restart anyone whose backoff is over
+        // 4. kill workers that are frozen
+        check_heartbeats(workers);
+
+        // 5. restart anyone whose backoff is over
         for (auto& w : workers)
             if (w.pid == -1 && Clock::now() >= w.restart_at) { spawn(w); by_pid[w.pid] = &w; }
     }
