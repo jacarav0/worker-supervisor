@@ -37,6 +37,9 @@ struct Worker {
     std::string live_cgroup;        // group the current process is in
     long long oom_seen = 0;         // out-of-memory kills already reported
 
+    std::string log_file;
+    int log_max_mb = 10;            // cap per log file, 0 = no cap
+
     int heartbeat_timeout = 0;      // seconds, 0 = off
     std::string heartbeat_file;
     long long heartbeat_mtime = 0;  // last file timestamp we saw
@@ -53,6 +56,8 @@ int next_timeout_ms(const std::vector<Worker>& workers, Clock::time_point now) {
             ms = static_cast<int>(std::max<long long>(left, 0));
         } else if (w.heartbeat_timeout > 0) {
             ms = 1000;      // check heartbeats once a second
+        } else if (w.log_max_mb > 0) {
+            ms = 5000;      // check log size every 5 seconds
         } else {
             continue;       // running, nothing to schedule
         }
@@ -75,6 +80,7 @@ std::vector<Worker> load(const std::string& path) {
             w.command = (*t)["command"].value_or(std::string{});
             w.cwd     = (*t)["cwd"].value_or(std::string{"."});
             w.heartbeat_timeout = (*t)["heartbeat_timeout"].value_or(0);
+            w.log_max_mb = (*t)["log_max_mb"].value_or(10);
             w.memory_max = (*t)["memory_max"].value_or(std::string{});
             if (auto env = (*t)["env"].as_table())
                 for (auto& [k, v] : *env)
@@ -182,6 +188,20 @@ void check_heartbeats(std::vector<Worker>& workers) {
     }
 }
 
+// when a log gets too big, keep it as name.log.1 and start over
+void check_logs(const std::vector<Worker>& workers) {
+    for (auto& w : workers) {
+        if (w.log_max_mb <= 0) continue;
+        std::error_code ec;  // so a full disk can't crash the supervisor
+        auto size = std::filesystem::file_size(w.log_file, ec);
+        if (ec || size < w.log_max_mb * 1024ull * 1024ull) continue;
+        std::filesystem::copy_file(w.log_file, w.log_file + ".1",
+            std::filesystem::copy_options::overwrite_existing, ec);
+        std::filesystem::resize_file(w.log_file, 0, ec);
+        std::cout << "[" << w.name << "] log reached " << w.log_max_mb << " MB, rotated" << std::endl;
+    }
+}
+
 void db_open() {
     sqlite3_open("state.db", &db);
     sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS workers("
@@ -221,6 +241,13 @@ void spawn(Worker& w) {
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, nullptr);  // let the worker receive signals
+        // the worker writes straight to its own file, so its logging
+        // keeps working even if the supervisor crashes
+        int log = open(w.log_file.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (log < 0) { perror("log file"); _exit(127); }
+        dup2(log, STDOUT_FILENO);
+        dup2(log, STDERR_FILENO);
+        close(log);
         if (chdir(w.cwd.c_str()) != 0) { perror("chdir"); _exit(127); }
         for (auto& [k, v] : w.env) setenv(k.c_str(), v.c_str(), 1);
         if (w.heartbeat_timeout > 0) setenv("HEARTBEAT_FILE", w.heartbeat_file.c_str(), 1);
@@ -302,6 +329,12 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "status")
         return show_status(argc > 2 ? argv[2] : "workers.toml");
 
+    if (argc > 2 && std::string(argv[1]) == "logs") {
+        std::string file = "logs/" + std::string(argv[2]) + ".log";
+        execlp("tail", "tail", "-n", "50", "-F", file.c_str(), (char*)nullptr);
+        perror("tail"); return 1;
+    }
+
     db_open();
 
     // turn SIGINT/SIGTERM into an fd that poll() can watch
@@ -325,6 +358,10 @@ int main(int argc, char** argv) {
     auto hb_dir = std::filesystem::current_path() / "heartbeats";
     std::filesystem::create_directories(hb_dir);
     for (auto& w : workers) w.heartbeat_file = (hb_dir / w.name).string();
+
+    auto log_dir = std::filesystem::current_path() / "logs";
+    std::filesystem::create_directories(log_dir);
+    for (auto& w : workers) w.log_file = (log_dir / (w.name + ".log")).string();
 
     adopt_survivors(workers);
     std::map<pid_t, Worker*> by_pid;
@@ -378,6 +415,7 @@ int main(int argc, char** argv) {
 
         // 4. kill workers that are frozen
         check_heartbeats(workers);
+        check_logs(workers);
 
         // 5. restart anyone whose backoff is over
         for (auto& w : workers)

@@ -3,3 +3,4 @@ state.db
 build/
 state.db*
 heartbeats/
+logs/
