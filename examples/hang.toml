@@ -1,0 +1,4 @@
+[[worker]]
+name = "freezer"
+command = "bash examples/hang.sh"
+heartbeat_timeout = 5

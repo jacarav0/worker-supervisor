@@ -2,3 +2,4 @@ build/
 state.db
 build/
 state.db*
+heartbeats/
