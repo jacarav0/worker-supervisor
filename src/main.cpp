@@ -24,11 +24,23 @@ struct Worker {
     std::string name;
     std::string command, cwd;
     std::map<std::string, std::string> env;
-    pid_t pid = -1;
+    pid_t pid = -1;   // -1 means "waiting to restart"
     int delay = 1;
     int pidfd = -1;   // -1 means "no pidfd open"
     Clock::time_point started, restart_at;
 };
+
+// how long poll() may sleep before the next restart is due
+int next_timeout_ms(const std::vector<Worker>& workers, Clock::time_point now) {
+    int best = -1;  // -1 = nothing scheduled
+    for (const auto& w : workers) {
+        if (w.pid != -1) continue;  // running, no restart due
+        auto left = std::chrono::ceil<std::chrono::milliseconds>(w.restart_at - now).count();
+        int ms = static_cast<int>(std::max<long long>(left, 0));
+        if (best == -1 || ms < best) best = ms;
+    }
+    return best;
+}
 
 std::vector<Worker> load(const std::string& path) {
     std::vector<Worker> ws;
@@ -135,8 +147,11 @@ int main(int argc, char** argv) {
                 owners.push_back(&wk);
             }
         }
-        // 2. sleep until a worker dies (max 100 ms, for Ctrl+C and restart timers)
-        poll(fds.data(), fds.size(), 100);
+
+        // 2. sleep until a worker dies or the next restart is due
+        int t = next_timeout_ms(workers, Clock::now());
+        if (t == -1 || t > 1000) t = 1000;  // cap until signalfd is in
+        poll(fds.data(), fds.size(), t);
 
         // 3. reap only the ones that died
         for (size_t i = 0; i < fds.size(); i++) {
