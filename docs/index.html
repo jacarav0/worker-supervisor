@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worker Supervisor</title>
+<meta name="description" content="Restarts workers that crash, freeze or use too much memory. For Linux and WSL2.">
+<meta name="claude:search" content="Landing page for Worker Supervisor, an open source process supervisor for Linux. It has a short illustrated replay of a frozen worker being restarted, the three problems it handles, install commands and links to the code. White, pale blue and navy.">
+<style>
+  :root { color-scheme: light; --ink: #16202f; --soft: #56657c; --line: #dfe6f0;
+          --blue: #3459cb; --navy: #152440; --pale: #f7f9fd; }
+  * { box-sizing: border-box; min-width: 0; }
+  body { margin: 0; background: #fff; color: var(--ink);
+         font: 17px/1.6 Inter, "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width: 1264px; margin: 0 auto; padding: 0 24px; }
+  a { color: var(--blue); }
+  a:focus-visible, button:focus-visible { outline: 3px solid #8fabff; outline-offset: 3px; }
+  h1, h2, h3, p, ol { margin: 0; }
+  h1 { font-size: clamp(38px, 5.4vw, 68px); line-height: 1.08; letter-spacing: -.035em; }
+  h2 { font-size: clamp(29px, 3.2vw, 42px); line-height: 1.15; letter-spacing: -.03em; }
+  h3 { font-size: 22px; line-height: 1.3; letter-spacing: -.01em; }
+  p { color: var(--soft); }
+  code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, Menlo, monospace; }
+
+  /* top bar and headline */
+  header.wrap { display: flex; align-items: center; gap: 12px; padding-top: 20px; padding-bottom: 20px; }
+  .logo { width: 32px; height: 32px; border-radius: 8px; background: var(--blue); color: #fff;
+          display: grid; place-items: center; font-weight: 700; font-size: 15px; }
+  header b { font-weight: 600; margin-right: auto; }
+  .button { display: inline-block; padding: 10px 18px; border: 1px solid var(--line); border-radius: 9px;
+            font-weight: 600; font-size: 15px; color: var(--ink); text-decoration: none; }
+  .button:hover { border-color: var(--blue); }
+  .main { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .main:hover { background: #2747a8; }
+  .hero { padding-top: 56px; }
+  .hero h1 + p { font-size: 20px; margin: 16px 0 24px; }
+
+  /* recovery demo */
+  .demo { margin-top: 48px; background: var(--navy); color: #fff; border-radius: 18px; padding: 26px 30px;
+          display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 32px; }
+  .story { padding: 12px 0; }
+  .story h2 { font-size: 34px; }
+  .story p { color: #b9c5da; margin: 16px 0 24px; }
+  .story ol { list-style: none; padding: 0; font-weight: 600; font-size: 16px; line-height: 2; }
+  .story li { color: #8d9cb8; }
+  .story li.now { color: #fff; }
+  .story li::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 12px;
+                      border-radius: 50%; background: #45567a; vertical-align: 2px; }
+  .story li.now::before { background: #8fabff; }
+  .console { background: var(--pale); color: var(--ink); border-radius: 12px; overflow: hidden; }
+  .bar { background: #fff; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center;
+         gap: 12px; font-size: 14px; font-weight: 600; }
+  .tag { background: #e6edff; color: var(--blue); padding: 4px 10px; border-radius: 6px; font-size: 13px; }
+  .screen { padding: 20px; }
+  .screen strong { font-size: 23px; letter-spacing: -.02em; }
+  table { width: 100%; margin-top: 14px; border-collapse: collapse; table-layout: fixed; font-size: 15px;
+          background: #fff; border: 1px solid var(--line); }
+  th, td { text-align: left; padding: 0 8px 0 14px; }
+  th { height: 38px; background: #eaeff8; color: var(--soft); font-size: 13px; font-weight: 600; }
+  td { height: 56px; border-top: 1px solid var(--line); }
+  td:first-child { font-weight: 600; }
+  .badge { font-size: 13px; font-weight: 600; padding: 4px 9px; border-radius: 6px; background: #e4f5ec; color: #0b6b4f; }
+  .bad td { background: #ffe9ed; color: #9b1c3c; }
+  .bad .badge { background: #fff; color: #9b1c3c; }
+  .replay { display: flex; align-items: center; gap: 14px; margin-top: 16px; }
+  .track { flex: 1; height: 4px; border-radius: 2px; background: #d8e1f3; }
+  .fill { height: 100%; width: 0; border-radius: 2px; background: var(--blue); }
+  .replay button { font: inherit; font-size: 14px; font-weight: 600; color: var(--blue); background: #fff;
+                   border: 1px solid var(--line); border-radius: 8px; padding: 0 14px; min-height: 40px; cursor: pointer; }
+  .note { font-size: 14px; margin-top: 14px; }
+
+  /* the bands below */
+  .band { padding: 80px 0; }
+  .tint { background: var(--pale); }
+  .problems { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; margin-top: 28px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 24px 28px; }
+  .card p { margin-top: 6px; }
+  .freeze { grid-row: span 2; background: #e9f0ff; border-color: #d5e2ff; padding: 30px; }
+  .freeze h3 { font-size: 32px; letter-spacing: -.03em; }
+  .freeze p { margin-top: 12px; max-width: 64ch; }
+  .steps { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 22px;
+           font-size: 15px; font-weight: 600; }
+  .steps span { background: #fff; padding: 7px 13px; border-radius: 7px; }
+  .steps i { color: var(--blue); font-style: normal; }
+  .split { display: grid; grid-template-columns: 1fr 1.2fr; gap: 64px; }
+  .split h2 + p { margin-top: 14px; }
+  .split p + p { margin-top: 14px; }
+  pre { margin: 0; background: var(--navy); color: #e8eefb; border-radius: 14px; padding: 26px 28px;
+        overflow-x: auto; font-size: 15px; line-height: 1.85; }
+  footer { background: var(--navy); color: #fff; padding: 36px 0; }
+  footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 28px; }
+  footer p { color: #b9c5da; font-size: 15px; }
+  footer a { color: #fff; font-weight: 600; font-size: 15px; text-decoration: none; margin-right: 24px; }
+  footer a:last-child { margin-right: 0; }
+  footer a:hover { text-decoration: underline; }
+
+  @media (max-width: 860px) {
+    .hero { padding-top: 32px; }
+    .demo { grid-template-columns: minmax(0, 1fr); padding: 20px 16px 16px; gap: 16px; }
+    .problems, .split { grid-template-columns: minmax(0, 1fr); }
+    .split { gap: 24px; }
+    .band { padding: 56px 0; }
+    .screen { padding: 16px 12px; }
+    table { font-size: 14px; }
+    th, td { padding: 0 4px 0 10px; }
+    pre { font-size: 13px; padding: 20px; }
+  }
+</style>
+</head>
+<body>
+<header class="wrap">
+  <div class="logo">W</div>
+  <b>Worker Supervisor</b>
+  <a class="button" href="https://github.com/jacarav0/worker-supervisor">GitHub &#8599;</a>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <h1>Keep your bots and agents running.</h1>
+    <p>Restarts workers that crash, freeze or use too much memory.</p>
+    <a class="button main" href="https://github.com/jacarav0/worker-supervisor">View on GitHub &#8599;</a>
+
+    <div class="demo">
+      <div class="story">
+        <h2>From frozen<br>to running.</h2>
+        <p>Follow discord-bot as the supervisor notices a missed heartbeat and brings it back.</p>
+        <ol id="steps">
+          <li class="now">Heartbeat missed</li>
+          <li>Worker restarting</li>
+          <li>Worker back online</li>
+        </ol>
+      </div>
+      <div class="console">
+        <div class="bar">Worker console <span class="tag">Illustrative replay</span></div>
+        <div class="screen">
+          <strong>Worker Supervisor</strong>
+          <table>
+            <tr><th>Name</th><th>State</th><th>Last restart</th></tr>
+            <tr id="bot" class="bad"><td>discord-bot</td><td><span class="badge" id="state">Frozen</span></td><td id="last">Heartbeat missing</td></tr>
+            <tr><td>price-alerts</td><td><span class="badge">Running</span></td><td>None</td></tr>
+          </table>
+          <div class="replay">
+            <div class="track"><div class="fill" id="fill"></div></div>
+            <button id="replay" type="button">Replay</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="note">Illustrative replay with demo data, not a live recording.</p>
+  </div>
+
+  <section class="band tint" style="margin-top: 56px"><div class="wrap">
+    <h2>Three ways a worker can stop doing its job.</h2>
+    <div class="problems">
+      <div class="card freeze">
+        <h3>Freezes</h3>
+        <p>The easy one to miss: a frozen worker still looks like it is running, but it makes no progress.</p>
+        <p>Your worker updates a small file while it works. If the updates stop, Worker Supervisor ends the stuck process and restarts it.</p>
+        <div class="steps"><span>Heartbeat stops</span><i>&rarr;</i><span>Process ends</span><i>&rarr;</i><span>Worker restarts</span></div>
+      </div>
+      <div class="card"><h3>Crashes</h3><p>Restarts a worker after it exits unexpectedly.</p></div>
+      <div class="card"><h3>Memory leaks</h3><p>Restarts a worker when it exceeds its memory limit.</p></div>
+    </div>
+  </div></section>
+
+  <section class="band"><div class="wrap split">
+    <div>
+      <h2>Get started</h2>
+      <p>These commands build the project and start its example workers. To run your own, add them to <code>workers.toml</code>.</p>
+      <p>Needs Linux, or WSL2 on Windows. The first line is for Ubuntu and Debian.</p>
+    </div>
+<pre>sudo apt install build-essential cmake git libsqlite3-dev
+git clone https://github.com/jacarav0/worker-supervisor.git
+cd worker-supervisor
+cmake -S . -B build &amp;&amp; cmake --build build
+./build/supervisor</pre>
+  </div></section>
+
+  <section class="band tint"><div class="wrap split">
+    <h2>How it works</h2>
+    <div>
+      <p>Worker Supervisor starts the workers listed in <code>workers.toml</code>. It watches for process exits, missed heartbeats, and workers exceeding their memory limits. When a worker fails, the supervisor restarts it. The dashboard shows each worker's state and why it last restarted.</p>
+      <p><a href="https://github.com/jacarav0/worker-supervisor/blob/main/docs/design.md">Read the design doc &#8599;</a></p>
+    </div>
+  </div></section>
+</main>
+
+<footer><div class="wrap">
+  <div><b>Worker Supervisor</b><p>Open source under the MIT License.</p></div>
+  <div><a href="https://github.com/jacarav0/worker-supervisor">GitHub &#8599;</a><a href="https://github.com/jacarav0/worker-supervisor/issues/new">Report a problem &#8599;</a></div>
+</div></footer>
+
+<script>
+  // The demo has three frames. Each one says what the discord-bot row shows.
+  const frames = [
+    { state: "Frozen",     last: "Heartbeat missing", bad: true },
+    { state: "Restarting", last: "Froze, 1s ago",     bad: true },
+    { state: "Running",    last: "Froze, 2s ago",     bad: false },
+  ];
+  const get = id => document.getElementById(id);
+  let timer;
+
+  function show(i) {
+    get("state").textContent = frames[i].state;
+    get("last").textContent = frames[i].last;
+    get("bot").className = frames[i].bad ? "bad" : "";
+    get("fill").style.width = i * 50 + "%";
+    [...get("steps").children].forEach((li, n) => li.className = n === i ? "now" : "");
+  }
+
+  // show frame i, then the next one 2 seconds later, and stop at the last
+  function play(i) {
+    clearTimeout(timer);
+    show(i);
+    if (i < frames.length - 1) timer = setTimeout(play, 2000, i + 1);
+  }
+
+  get("replay").onclick = () => play(0);
+  // people who turned animations off only see it move if they press Replay
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) play(0);
+</script>
+</body>
+</html>
+
