@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worker Supervisor</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f8f9fc; color: #16202f;
+         font: 14px/1.4 Inter, "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width: 1448px; margin: 0 auto; padding: 0 72px; }
+  header { background: #fff; border-bottom: 1px solid #e4e9f1; }
+  header .wrap { display: flex; align-items: center; gap: 11px; height: 60px; }
+  .logo { width: 34px; height: 34px; border-radius: 8px; background: #3459cb; color: #fff;
+          display: grid; place-items: center; font-weight: 700; font-size: 17px; }
+  .brand { font-weight: 600; font-size: 18px; margin-right: auto; }
+
+  h1 { font-size: 43px; line-height: 1.2; letter-spacing: -.01em; margin: 46px 0 14px; }
+  h2 { font-size: 29px; line-height: 1.2; margin: 0 0 14px; }
+  .summary { font-size: 18px; color: #5b6b82; margin: 0 0 42px; }
+  .summary b { font-weight: 400; color: #243f7d; margin-left: 16px; padding-left: 18px;
+               border-left: 1px solid #d3dbe4; }
+  .notice { margin: 0 0 24px; padding: 12px 16px; border-radius: 8px;
+            background: #fff6e0; color: #7a4b00; }
+  [hidden] { display: none; }
+
+  .card { background: #fff; border: 1px solid #e1e7ef; border-radius: 14px; overflow-x: auto; }
+  table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: fixed; }
+  th, td { text-align: left; padding: 0 0 0 21px; }
+  th { height: 46px; background: #f4f7fb; color: #4d5d75; font-size: 13px; font-weight: 600; }
+  td { height: 74px; border-top: 1px solid #e4e9f1; overflow-wrap: anywhere; }
+  .name { font-size: 17px; font-weight: 600; }
+  .machine { color: #465a78; }
+  .badge { padding: 5px 8px; border-radius: 6px; font-size: 13px; font-weight: 600;
+           background: #e9edf3; color: #4d5d75; }
+  .running { background: #e6f6ef; color: #0b6b4f; }
+  .restarting { background: #ffdce3; color: #a61c3c; }
+  tr.problem td { background: #fff1f3; color: #8f1836; }
+  tr.problem td:first-child { box-shadow: inset 4px 0 #ba2a4c; }
+  @media (max-width: 700px) { .wrap { padding: 0 20px; } h1 { font-size: 32px; } }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="logo">W</div>
+  <div class="brand">Worker console</div>
+  <span class="badge" id="live">Connecting</span>
+</div></header>
+
+<main class="wrap">
+  <h1>Worker Supervisor</h1>
+  <p class="summary"><span id="counts">Loading</span><b id="total"></b></p>
+  <p class="notice" id="notice" hidden></p>
+  <h2>Workers</h2>
+  <div class="card"><table>
+    <colgroup><col style="width:22%"><col style="width:18%"><col style="width:15%">
+              <col style="width:14%"><col></colgroup>
+    <thead><tr><th>Name</th><th>Machine</th><th>State</th><th>Restarts (24h)</th><th>Last restart</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function ago(s) {
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+
+function cell(text, cls) {
+  const td = document.createElement("td");
+  const span = document.createElement("span");
+  span.textContent = text;   // textContent, so a name can never run as HTML
+  span.className = cls || "";
+  td.append(span);
+  return td;
+}
+
+function setBadge(text, cls) { $("live").textContent = text; $("live").className = "badge " + cls; }
+function setNotice(text) { $("notice").textContent = text; $("notice").hidden = !text; }
+
+function show(data) {
+  const ws = data.workers;
+  const count = state => ws.filter(w => w.state === state).length;
+  const total = ws.reduce((sum, w) => sum + w.restarts_24h, 0);
+
+  $("counts").textContent = [ws.length + (ws.length === 1 ? " worker" : " workers")]
+    .concat(["running", "restarting", "stopped"].filter(count).map(s => count(s) + " " + s))
+    .join(" · ");
+  $("total").textContent = (total || "No") + (total === 1 ? " restart" : " restarts") + " in the last 24h";
+
+  $("rows").replaceChildren(...ws.map(w => {
+    const tr = document.createElement("tr");
+    if (w.state === "restarting") tr.className = "problem";
+    tr.append(
+      cell(w.name, "name"),
+      cell(data.machine, "machine"),
+      cell(w.state[0].toUpperCase() + w.state.slice(1), "badge " + w.state),
+      cell(w.restarts_24h),
+      cell(w.last_reason ? w.last_reason + ", " + ago(w.last_ago) : "None"));
+    return tr;
+  }));
+
+  setBadge(data.supervisor ? "Live" : "Supervisor off", data.supervisor ? "running" : "");
+  setNotice(data.supervisor ? "" : "Supervisor isn't running. Showing the last known state.");
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/workers");
+    if (!res.ok) throw new Error(res.status);
+    show(await res.json());
+  } catch {
+    setBadge("Disconnected", "restarting");
+    setNotice("Can't reach the dashboard. Start it again with: ./build/supervisor dashboard");
+  }
+  setTimeout(refresh, 2000);   // ask again 2 seconds after this answer
+}
+refresh();
+</script>
+</body>
+</html>
+

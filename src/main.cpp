@@ -19,6 +19,7 @@
 #include <iterator>
 #include <sqlite3.h>
 #include "toml.hpp"
+#include "httplib.h"
 
 sqlite3* db = nullptr;
 using Clock = std::chrono::steady_clock;
@@ -41,6 +42,7 @@ struct Worker {
     int log_max_mb = 10;            // cap per log file, 0 = no cap
 
     int heartbeat_timeout = 0;      // seconds, 0 = off
+    bool froze = false;             // we killed it for being silent
     std::string heartbeat_file;
     long long heartbeat_mtime = 0;  // last file timestamp we saw
     Clock::time_point last_beat;    // when we saw it change
@@ -183,6 +185,7 @@ void check_heartbeats(std::vector<Worker>& workers) {
         if (Clock::now() - w.last_beat < std::chrono::seconds(w.heartbeat_timeout)) continue;
         std::cout << "[" << w.name << "] hung: no heartbeat for "
                   << w.heartbeat_timeout << "s, killing pid=" << w.pid << std::endl;
+        w.froze = true;
         kill(-w.pid, SIGKILL);   // its pidfd wakes poll(), then it restarts as usual
         reset_heartbeat(w);      // so we don't report it twice
     }
@@ -204,12 +207,36 @@ void check_logs(const std::vector<Worker>& workers) {
 
 void db_open() {
     sqlite3_open("state.db", &db);
+    sqlite3_busy_timeout(db, 2000);  // wait if another process is using the file
     sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS workers("
                      "name TEXT PRIMARY KEY, pid INTEGER, restarts INTEGER DEFAULT 0)",
+                 nullptr, nullptr, nullptr);
+    sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS restarts(name TEXT, at INTEGER, reason TEXT);"
+                     "CREATE INDEX IF NOT EXISTS restarts_by_name ON restarts(name, at);"
+                     "CREATE TABLE IF NOT EXISTS supervisor("
+                     "id INTEGER PRIMARY KEY, pid INTEGER, start_time INTEGER)",
                  nullptr, nullptr, nullptr);
     // adds the column once; on later runs this fails harmlessly
     sqlite3_exec(db, "ALTER TABLE workers ADD COLUMN start_time INTEGER DEFAULT 0",
                  nullptr, nullptr, nullptr);
+}
+
+// so "status" and the dashboard can tell if the supervisor is alive
+void db_save_supervisor() {
+    std::string sql = "INSERT OR REPLACE INTO supervisor(id,pid,start_time) VALUES(1," +
+        std::to_string(getpid()) + "," + std::to_string(proc_start_time(getpid())) + ")";
+    sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+}
+
+// one row per death: who, when, why
+void db_save_restart(const std::string& name, const std::string& reason) {
+    sqlite3_stmt* st;
+    sqlite3_prepare_v2(db, "INSERT INTO restarts(name,at,reason) VALUES(?,strftime('%s','now'),?)",
+                       -1, &st, nullptr);
+    sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
 }
 
 void db_save(const Worker& w) {
@@ -290,44 +317,153 @@ void adopt_survivors(std::vector<Worker>& workers) {
     sqlite3_finalize(st);
 }
 
-// print one line per worker, from a second terminal
-int show_status(const std::string& config) {
-    auto workers = load(config);
-    if (workers.empty()) { std::cerr << "error: no workers in " << config << "\n"; return 1; }
-    db_open();
+struct Status {
+    std::string name, state;       // running, restarting or stopped
+    int pid = 0, restarts = 0;
+    long uptime = 0;               // seconds
+    int restarts_24h = 0;
+    std::string last_reason;       // empty = never restarted
+    long long last_ago = 0;        // seconds since the last restart
+};
+
+// is the supervisor itself alive? same pid + start time check as for workers
+bool supervisor_running() {
+    bool alive = false;
+    sqlite3_stmt* st;
+    sqlite3_prepare_v2(db, "SELECT pid, start_time FROM supervisor", -1, &st, nullptr);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        long long start = sqlite3_column_int64(st, 1);
+        alive = start > 0 && proc_start_time(sqlite3_column_int(st, 0)) == start;
+    }
+    sqlite3_finalize(st);
+    return alive;
+}
+
+// what state.db and /proc say about each worker right now
+std::vector<Status> read_status(const std::vector<Worker>& workers, bool supervisor) {
+    std::vector<Status> out;
     double now = 0;  // seconds since boot
     std::ifstream("/proc/uptime") >> now;
-
-    printf("%-16s %-8s %8s %10s %9s\n", "NAME", "STATE", "PID", "UPTIME", "RESTARTS");
     for (auto& w : workers) {
-        int pid = 0, restarts = 0;
+        Status s;
+        s.name = w.name;
         long long start = 0;
         sqlite3_stmt* st;
         sqlite3_prepare_v2(db, "SELECT pid, start_time, restarts FROM workers WHERE name=?",
                            -1, &st, nullptr);
         sqlite3_bind_text(st, 1, w.name.c_str(), -1, SQLITE_TRANSIENT);
         if (sqlite3_step(st) == SQLITE_ROW) {
-            pid = sqlite3_column_int(st, 0);
+            s.pid = sqlite3_column_int(st, 0);
             start = sqlite3_column_int64(st, 1);
-            restarts = sqlite3_column_int(st, 2);
+            s.restarts = sqlite3_column_int(st, 2);
         }
         sqlite3_finalize(st);
 
         // same pid and same start time = really our worker
-        if (start > 0 && proc_start_time(pid) == start) {
-            long up = static_cast<long>(now - double(start) / sysconf(_SC_CLK_TCK));
-            printf("%-16s %-8s %8d %9lds %9d\n", w.name.c_str(), "running", pid, up, restarts);
+        if (start > 0 && proc_start_time(s.pid) == start) {
+            s.state = "running";
+            s.uptime = static_cast<long>(now - double(start) / sysconf(_SC_CLK_TCK));
         } else {
-            printf("%-16s %-8s %8s %10s %9d\n", w.name.c_str(), "down", "-", "-", restarts);
+            // dead: only a living supervisor will bring it back
+            s.state = supervisor ? "restarting" : "stopped";
         }
+
+        sqlite3_prepare_v2(db,
+            "SELECT reason, strftime('%s','now') - at, "
+            "(SELECT COUNT(*) FROM restarts WHERE name=?1 AND at > strftime('%s','now') - 86400) "
+            "FROM restarts WHERE name=?1 ORDER BY at DESC, rowid DESC LIMIT 1", -1, &st, nullptr);
+        sqlite3_bind_text(st, 1, w.name.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            s.last_reason = (const char*)sqlite3_column_text(st, 0);
+            s.last_ago = sqlite3_column_int64(st, 1);
+            s.restarts_24h = sqlite3_column_int(st, 2);
+        }
+        sqlite3_finalize(st);
+        out.push_back(s);
+    }
+    return out;
+}
+
+// print one line per worker, from a second terminal
+int show_status(const std::string& config) {
+    auto workers = load(config);
+    if (workers.empty()) { std::cerr << "error: no workers in " << config << "\n"; return 1; }
+    db_open();
+    printf("%-16s %-10s %8s %10s %9s\n", "NAME", "STATE", "PID", "UPTIME", "RESTARTS");
+    for (auto& s : read_status(workers, supervisor_running())) {
+        if (s.state == "running")
+            printf("%-16s %-10s %8d %9lds %9d\n", s.name.c_str(), "running", s.pid, s.uptime, s.restarts);
+        else
+            printf("%-16s %-10s %8s %10s %9d\n", s.name.c_str(), s.state.c_str(), "-", "-", s.restarts);
     }
     sqlite3_close(db);
+    return 0;
+}
+
+// a small web server: "/" is the page, "/api/workers" is the data it shows
+int run_dashboard(const std::string& config) {
+    auto workers = load(config);
+    if (workers.empty()) { std::cerr << "error: no workers in " << config << "\n"; return 1; }
+    db_open();
+    char machine[256] = "";
+    gethostname(machine, sizeof(machine) - 1);
+
+    httplib::Server server;
+
+    // refuse requests that reached us through some other website's name
+    server.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+        auto host = req.get_header_value("Host");
+        if (host == "localhost:8080" || host == "127.0.0.1:8080")
+            return httplib::Server::HandlerResponse::Unhandled;  // fine, carry on
+        res.status = 403;
+        return httplib::Server::HandlerResponse::Handled;
+    });
+
+    // read the file on every request, so you can edit the page and just refresh
+    server.Get("/", [](const httplib::Request&, httplib::Response& res) {
+        std::ifstream f("web/index.html");
+        if (!f) {
+            res.status = 500;
+            res.set_content("web/index.html not found. Start this from the project folder.", "text/plain");
+            return;
+        }
+        res.set_content(std::string((std::istreambuf_iterator<char>(f)), {}), "text/html");
+    });
+
+    server.Get("/api/workers", [&](const httplib::Request&, httplib::Response& res) {
+        bool supervisor = supervisor_running();
+        toml::array list;
+        for (auto& s : read_status(workers, supervisor))
+            list.push_back(toml::table{
+                {"name", s.name},
+                {"state", s.state},
+                {"pid", s.state == "running" ? s.pid : 0},
+                {"uptime", static_cast<int64_t>(s.uptime)},
+                {"restarts", s.restarts},
+                {"restarts_24h", s.restarts_24h},
+                {"last_reason", s.last_reason},
+                {"last_ago", static_cast<int64_t>(s.last_ago)}});
+        std::ostringstream json;
+        json << toml::json_formatter{toml::table{
+            {"machine", std::string(machine)}, {"supervisor", supervisor}, {"workers", list}}};
+        res.set_content(json.str(), "application/json");
+    });
+
+    std::cout << "dashboard on http://localhost:8080 (Ctrl+C to stop)" << std::endl;
+    // 127.0.0.1 = only this machine can connect
+    if (!server.listen("127.0.0.1", 8080)) {
+        std::cerr << "error: could not use port 8080 (already in use?)\n";
+        return 1;
+    }
     return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "status")
         return show_status(argc > 2 ? argv[2] : "workers.toml");
+
+    if (argc > 1 && std::string(argv[1]) == "dashboard")
+        return run_dashboard(argc > 2 ? argv[2] : "workers.toml");
 
     if (argc > 2 && std::string(argv[1]) == "logs") {
         std::string file = "logs/" + std::string(argv[2]) + ".log";
@@ -353,6 +489,7 @@ int main(int argc, char** argv) {
     }
 
     if (!setup_cgroups(workers)) return 1;
+    db_save_supervisor();
 
     // full path, because each worker may run in a different folder
     auto hb_dir = std::filesystem::current_path() / "heartbeats";
@@ -389,9 +526,9 @@ int main(int argc, char** argv) {
         // 3. reap only the ones that died
         for (size_t i = 0; i < owners.size(); i++) {
             if (!(fds[i].revents & POLLIN)) continue;
-            int status;
+            int status = 0;
             pid_t pid = owners[i]->pid;
-            waitpid(pid, &status, 0);  // fails for adopted workers, which is fine
+            bool ours = waitpid(pid, &status, 0) == pid;  // fails for adopted workers, which is fine
 
             if (by_pid.count(pid)) {
                 Worker* w = by_pid[pid]; by_pid.erase(pid);
@@ -401,9 +538,20 @@ int main(int argc, char** argv) {
                     std::chrono::system_clock::now().time_since_epoch()).count();
                 std::cout << "REAP " << pid << " " << ns << std::endl;
                 kill(-pid, SIGKILL);
-                if (!w->memory_max.empty() && oom_kills(w->live_cgroup) > w->oom_seen)
+                std::string reason = "Crashed";
+                if (w->froze) {
+                    reason = "Froze";
+                } else if (!w->memory_max.empty() && oom_kills(w->live_cgroup) > w->oom_seen) {
+                    reason = "Out of memory";
                     std::cout << "[" << w->name << "] ran out of memory (limit "
                               << w->memory_max << ")" << std::endl;
+                } else if (!ours) {
+                    reason = "Unknown";   // adopted: only a parent gets the exit code
+                } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                    reason = "Exited";    // finished normally, exit code 0
+                }
+                w->froze = false;
+                db_save_restart(w->name, reason);
                 auto ran = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - w->started).count();
                 if (ran >= 10) w->delay = 1;
                 std::cout << "[" << w->name << "] died after " << ran << "s, restart in " << w->delay << "s" << std::endl;
