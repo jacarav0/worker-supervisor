@@ -400,6 +400,18 @@ int show_status(const std::string& config) {
     return 0;
 }
 
+// the last part of a file, starting at a full line
+std::string read_tail(const std::string& path, long long max_bytes) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);  // ate = open at the end
+    if (!f) return "";
+    long long size = f.tellg();
+    long long start = std::max(0LL, size - max_bytes);
+    f.seekg(start);
+    std::string text((std::istreambuf_iterator<char>(f)), {});
+    if (start > 0) text.erase(0, text.find('\n') + 1);  // drop the line we cut in half
+    return text;
+}
+
 // a small web server: "/" is the page, "/api/workers" is the data it shows
 int run_dashboard(const std::string& config) {
     auto workers = load(config);
@@ -447,6 +459,16 @@ int run_dashboard(const std::string& config) {
         json << toml::json_formatter{toml::table{
             {"machine", std::string(machine)}, {"supervisor", supervisor}, {"workers", list}}};
         res.set_content(json.str(), "application/json");
+    });
+
+    server.Get("/api/log", [&](const httplib::Request& req, httplib::Response& res) {
+        auto name = req.get_param_value("name");
+        for (auto& w : workers) {
+            if (w.name != name) continue;  // only names from the config, never a path
+            res.set_content(read_tail("logs/" + w.name + ".log", 32 * 1024), "text/plain; charset=utf-8");
+            return;
+        }
+        res.status = 404;
     });
 
     std::cout << "dashboard on http://localhost:8080 (Ctrl+C to stop)" << std::endl;

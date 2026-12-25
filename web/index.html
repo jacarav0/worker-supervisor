@@ -37,6 +37,22 @@
   .restarting { background: #ffdce3; color: #a61c3c; }
   tr.problem td { background: #fff1f3; color: #8f1836; }
   tr.problem td:first-child { box-shadow: inset 4px 0 #ba2a4c; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover td { background: #f8fafd; }
+  tbody tr.problem:hover td { background: #ffe8ec; }
+  tr.selected .name { text-decoration: underline; text-underline-offset: 4px; }
+  .hint { color: #5b6b82; font-size: 15px; margin: -6px 0 14px; }
+  .open { border: 0; background: none; color: #3459cb; font-size: 22px;
+          padding: 8px 12px; cursor: pointer; }
+  .panel { margin: 24px 0 48px; padding: 24px; }
+  .panel h2 { font-size: 22px; margin: 0 0 16px; overflow-wrap: anywhere; }
+  .stats { display: flex; flex-wrap: wrap; gap: 12px 48px; margin: 0 0 22px; }
+  .stats dt { color: #5b6b82; font-size: 13px; }
+  .stats dd { margin: 2px 0 0; font-size: 16px; font-weight: 600; }
+  .panel h3 { font-size: 14px; margin: 0 0 8px; }
+  pre { margin: 0; padding: 14px 16px; height: 320px; overflow: auto; border-radius: 8px;
+        background: #16202f; color: #e4e9f1; font: 13px/1.5 Consolas, monospace;
+        white-space: pre-wrap; overflow-wrap: anywhere; }
   @media (max-width: 700px) { .wrap { padding: 0 20px; } h1 { font-size: 32px; } }
 </style>
 </head>
@@ -52,31 +68,98 @@
   <p class="summary"><span id="counts">Loading</span><b id="total"></b></p>
   <p class="notice" id="notice" hidden></p>
   <h2>Workers</h2>
+  <p class="hint">Select a worker to see its latest restart and recent log.</p>
   <div class="card"><table>
     <colgroup><col style="width:22%"><col style="width:18%"><col style="width:15%">
-              <col style="width:14%"><col></colgroup>
-    <thead><tr><th>Name</th><th>Machine</th><th>State</th><th>Restarts (24h)</th><th>Last restart</th></tr></thead>
+              <col style="width:14%"><col><col style="width:64px"></colgroup>
+    <thead><tr><th>Name</th><th>Machine</th><th>State</th><th>Restarts (24h)</th><th>Last restart</th><th></th></tr></thead>
     <tbody id="rows"></tbody>
   </table></div>
+  <section class="card panel" id="panel" hidden>
+    <h2 id="p-name"></h2>
+    <dl class="stats">
+      <div><dt>Uptime</dt><dd id="p-uptime"></dd></div>
+      <div><dt>Restarts (24h)</dt><dd id="p-restarts"></dd></div>
+      <div><dt>Last restart</dt><dd id="p-last"></dd></div>
+    </dl>
+    <h3>Recent output</h3>
+    <pre id="p-log" tabindex="0"></pre>
+  </section>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
 
-function ago(s) {
-  if (s < 60) return s + "s ago";
-  if (s < 3600) return Math.floor(s / 60) + "m ago";
-  if (s < 86400) return Math.floor(s / 3600) + "h ago";
-  return Math.floor(s / 86400) + "d ago";
+const rows = {};      // worker name -> its table row
+let selected = "";    // the worker shown in the panel
+let latest = null;    // the last data we received
+
+function time(s) {
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h";
+  return Math.floor(s / 86400) + "d";
+}
+const lastRestart = w => w.last_reason ? w.last_reason + ", " + time(w.last_ago) + " ago" : "None";
+
+// each row is made once, then only its text changes, so a click never hits a deleted row
+function makeRow(name) {
+  const tr = document.createElement("tr");
+  for (let i = 0; i < 5; i++) {
+    const td = document.createElement("td");
+    td.append(document.createElement("span"));
+    tr.append(td);
+  }
+  const button = document.createElement("button");   // a real button also works with Tab and Enter
+  button.className = "open";
+  button.textContent = "\u203a";
+  button.setAttribute("aria-label", "Show " + name);
+  const td = document.createElement("td");
+  td.style.padding = 0;
+  td.append(button);
+  tr.append(td);
+  tr.onclick = () => select(name);
+  $("rows").append(tr);
+  return tr;
 }
 
-function cell(text, cls) {
-  const td = document.createElement("td");
-  const span = document.createElement("span");
+function setCell(tr, i, text, cls) {
+  const span = tr.children[i].firstChild;
   span.textContent = text;   // textContent, so a name can never run as HTML
   span.className = cls || "";
-  td.append(span);
-  return td;
+}
+
+function select(name) {
+  selected = selected === name ? "" : name;   // a second click closes it
+  $("p-log").textContent = "";
+  show(latest);
+  if (!selected) return;
+  loadLog();
+  $("panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function showPanel(w) {
+  $("panel").hidden = !w;
+  if (!w) return;
+  $("p-name").textContent = w.name;
+  $("p-uptime").textContent = w.state === "running" ? time(w.uptime) : "Not running";
+  $("p-restarts").textContent = w.restarts_24h;
+  $("p-last").textContent = lastRestart(w);
+}
+
+async function loadLog() {
+  const name = selected;
+  if (!name) return;
+  const res = await fetch("/api/log?name=" + encodeURIComponent(name));
+  if (!res.ok) throw new Error(res.status);
+  const text = (await res.text()).replace(/\x1b\[[0-9;]*m/g, "") || "No output yet.";  // no color codes
+  if (name !== selected) return;   // another worker was picked while we waited
+  const log = $("p-log");
+  if (log.textContent === text) return;
+  const first = log.textContent === "";
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 20;
+  log.textContent = text;
+  if (first || atEnd) log.scrollTop = log.scrollHeight;   // follow new lines unless you scrolled up
 }
 
 function setBadge(text, cls) { $("live").textContent = text; $("live").className = "badge " + cls; }
@@ -92,17 +175,18 @@ function show(data) {
     .join(" · ");
   $("total").textContent = (total || "No") + (total === 1 ? " restart" : " restarts") + " in the last 24h";
 
-  $("rows").replaceChildren(...ws.map(w => {
-    const tr = document.createElement("tr");
-    if (w.state === "restarting") tr.className = "problem";
-    tr.append(
-      cell(w.name, "name"),
-      cell(data.machine, "machine"),
-      cell(w.state[0].toUpperCase() + w.state.slice(1), "badge " + w.state),
-      cell(w.restarts_24h),
-      cell(w.last_reason ? w.last_reason + ", " + ago(w.last_ago) : "None"));
-    return tr;
-  }));
+  latest = data;
+  for (const w of ws) {
+    const tr = rows[w.name] ||= makeRow(w.name);
+    tr.classList.toggle("problem", w.state === "restarting");
+    tr.classList.toggle("selected", w.name === selected);
+    setCell(tr, 0, w.name, "name");
+    setCell(tr, 1, data.machine, "machine");
+    setCell(tr, 2, w.state[0].toUpperCase() + w.state.slice(1), "badge " + w.state);
+    setCell(tr, 3, w.restarts_24h);
+    setCell(tr, 4, lastRestart(w));
+  }
+  showPanel(ws.find(w => w.name === selected));
 
   setBadge(data.supervisor ? "Live" : "Supervisor off", data.supervisor ? "running" : "");
   setNotice(data.supervisor ? "" : "Supervisor isn't running. Showing the last known state.");
@@ -113,6 +197,7 @@ async function refresh() {
     const res = await fetch("/api/workers");
     if (!res.ok) throw new Error(res.status);
     show(await res.json());
+    await loadLog();
   } catch {
     setBadge("Disconnected", "restarting");
     setNotice("Can't reach the dashboard. Start it again with: ./build/supervisor dashboard");
